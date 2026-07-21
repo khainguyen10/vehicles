@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Aperture — On-device image classifier</title>
+
+<!-- Tailwind (utility classes) -->
+<script src="https://cdn.tailwindcss.com"></script>
+
+<!-- TensorFlow.js + Teachable Machine Image library (unchanged model runtime) -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@latest/dist/teachablemachine-image.min.js"></script>
+
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Inter:wght@400;450;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+
+<script>
+  tailwind.config = {
+    theme: {
+      extend: {
+        colors: {
+          ink:     '#080B14',
+          panel:   '#0F1524',
+          panel2:  '#161E30',
+          line:    '#243049',
+          text:    '#EAEEF9',
+          muted:   '#8493B4',
+          signal:  '#F5A623',
+          cool:    '#5B7CFF',
+          ok:      '#4ADE9A',
+          bad:     '#FF6B6B',
+        },
+        fontFamily: {
+          display: ['"Space Grotesk"', 'sans-serif'],
+          body:    ['Inter', 'sans-serif'],
+          mono:    ['"IBM Plex Mono"', 'monospace'],
+        },
+      },
+    },
+  };
+</script>
+
+<style>
+  :root { color-scheme: dark; }
+  body { background: #080B14; }
+
+  /* quiet instrument-grid backdrop */
+  .grid-bg {
+    background-image:
+      linear-gradient(rgba(91,124,255,0.045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(91,124,255,0.045) 1px, transparent 1px);
+    background-size: 44px 44px;
+    -webkit-mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, #000 40%, transparent 100%);
+            mask-image: radial-gradient(ellipse 80% 60% at 50% 0%, #000 40%, transparent 100%);
+  }
+
+  /* viewfinder corner brackets on the capture frame */
+  .viewfinder::before,
+  .viewfinder::after,
+  .viewfinder > .vf-b::before,
+  .viewfinder > .vf-b::after {
+    content: ""; position: absolute; width: 22px; height: 22px;
+    border-color: var(--vf, #F5A623); border-style: solid; border-width: 0;
+    transition: border-color .25s ease;
+  }
+  .viewfinder::before { top: 10px; left: 10px; border-top-width: 2px; border-left-width: 2px; }
+  .viewfinder::after  { top: 10px; right: 10px; border-top-width: 2px; border-right-width: 2px; }
+  .viewfinder > .vf-b::before { bottom: 10px; left: 10px; border-bottom-width: 2px; border-left-width: 2px; }
+  .viewfinder > .vf-b::after  { bottom: 10px; right: 10px; border-bottom-width: 2px; border-right-width: 2px; }
+
+  /* scanning sweep while inference runs */
+  .scan { position: absolute; inset: 0; overflow: hidden; pointer-events: none; opacity: 0; transition: opacity .2s; }
+  .scan.on { opacity: 1; }
+  .scan::after {
+    content: ""; position: absolute; left: 0; right: 0; height: 34%;
+    background: linear-gradient(180deg, transparent, rgba(245,166,35,0.22), transparent);
+    animation: sweep 1.15s ease-in-out infinite;
+  }
+  @keyframes sweep { 0% { top: -34%; } 100% { top: 100%; } }
+
+  /* confidence bars */
+  .track { background: #131A2A; border-radius: 999px; overflow: hidden; }
+  .fill  { width: 0; height: 100%; border-radius: 999px; transition: width .9s cubic-bezier(.16,1,.3,1); }
+
+  .status-dot { animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+
+  .rowin { opacity: 0; transform: translateY(6px); animation: rowin .45s ease forwards; }
+  @keyframes rowin { to { opacity: 1; transform: none; } }
+
+  *:focus-visible { outline: 2px solid #F5A623; outline-offset: 3px; border-radius: 6px; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .fill { transition: none; }
+    .scan::after { animation: none; }
+    .status-dot { animation: none; }
+    .rowin { animation: none; opacity: 1; transform: none; }
+  }
+</style>
+</head>
+
+<body class="font-body text-text min-h-screen antialiased selection:bg-signal/30">
+
+  <!-- backdrop -->
+  <div class="grid-bg fixed inset-0 -z-10"></div>
+
+  <main class="max-w-6xl mx-auto px-5 sm:px-8 py-8 sm:py-12">
+
+    <!-- Header -->
+    <header class="flex items-start justify-between gap-4 flex-wrap mb-9">
+      <div class="flex items-center gap-3.5">
+        <div class="w-11 h-11 rounded-xl bg-panel2 border border-line grid place-items-center shrink-0">
+          <!-- aperture mark -->
+          <svg viewBox="0 0 24 24" class="w-6 h-6 text-signal" fill="none" stroke="currentColor" stroke-width="1.6">
+            <circle cx="12" cy="12" r="9"/>
+            <path d="M12 3 L16 10 H8 Z M21 12 L14 16 V8 Z M3 12 L10 8 V16 Z" fill="currentColor" stroke="none" opacity=".9"/>
+          </svg>
+        </div>
+        <div>
+          <p class="font-mono text-[11px] tracking-[0.22em] text-muted uppercase">Teachable Machine · TensorFlow.js</p>
+          <h1 class="font-display text-2xl sm:text-[28px] font-semibold leading-none mt-1">Aperture</h1>
+        </div>
+      </div>
+
+      <!-- Status pill (loading / ready / error) -->
+      <div id="status" role="status" aria-live="polite"
+           class="flex items-center gap-2.5 rounded-full border border-line bg-panel/70 backdrop-blur px-4 py-2">
+        <span id="status-dot" class="status-dot w-2.5 h-2.5 rounded-full bg-signal"></span>
+        <span id="status-text" class="font-mono text-xs tracking-wide text-muted">Loading model…</span>
+      </div>
+    </header>
+
+    <p class="text-muted max-w-2xl mb-8 text-[15px] leading-relaxed">
+      Drop in an image and the model reads it entirely in your browser — nothing is uploaded.
+      You get the five most likely classes, ranked by confidence.
+    </p>
+
+    <!-- Two-column workspace -->
+    <div class="grid lg:grid-cols-[1.05fr_1fr] gap-5 lg:gap-6">
+
+      <!-- LEFT · capture -->
+      <section class="rounded-2xl border border-line bg-panel/70 backdrop-blur p-3.5">
+        <div id="dropzone"
+             tabindex="0" role="button" aria-label="Add an image to classify"
+             class="viewfinder relative rounded-xl border-2 border-dashed border-line bg-ink/60
+                    aspect-[4/3] grid place-items-center overflow-hidden cursor-pointer
+                    transition-colors duration-200 hover:border-signal/60"
+             style="--vf:#2A3550">
+          <span class="vf-b"></span>
+
+          <!-- empty prompt -->
+          <div id="prompt" class="text-center px-6 pointer-events-none">
+            <svg viewBox="0 0 24 24" class="w-9 h-9 mx-auto text-muted mb-3" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M12 16V4m0 0L8 8m4-4 4 4"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+            </svg>
+            <p class="font-display text-[17px] font-medium text-text">Drop an image to classify</p>
+            <p class="text-muted text-sm mt-1">or <span class="text-signal underline decoration-signal/40 underline-offset-2">browse files</span></p>
+            <p class="font-mono text-[11px] text-muted/70 mt-3 tracking-wide">JPG · PNG · WEBP · GIF</p>
+          </div>
+
+          <!-- preview -->
+          <img id="preview" alt="" class="hidden absolute inset-0 w-full h-full object-contain bg-ink" />
+          <div id="scan" class="scan"></div>
+        </div>
+
+        <input id="file" type="file" accept="image/*" class="sr-only" />
+
+        <div class="flex items-center justify-between gap-3 mt-3.5 px-1">
+          <p id="filename" class="font-mono text-xs text-muted truncate">No file selected</p>
+          <button id="clearBtn"
+                  class="hidden shrink-0 font-mono text-xs text-muted hover:text-text border border-line
+                         hover:border-signal/50 rounded-lg px-3 py-1.5 transition-colors">
+            Clear
+          </button>
+        </div>
+      </section>
+
+      <!-- RIGHT · readout -->
+      <section class="rounded-2xl border border-line bg-panel/70 backdrop-blur p-5 sm:p-6 min-h-[340px] flex flex-col">
+        <div class="flex items-center justify-between mb-5">
+          <h2 class="font-mono text-[11px] tracking-[0.22em] uppercase text-muted">Prediction readout</h2>
+          <span id="infer-flag" class="hidden font-mono text-[11px] text-signal tracking-wide">reading…</span>
+        </div>
+
+        <!-- empty / message state -->
+        <div id="empty" class="flex-1 grid place-items-center text-center">
+          <div class="max-w-xs">
+            <div class="w-12 h-12 rounded-full border border-line grid place-items-center mx-auto mb-4">
+              <span class="w-2 h-2 rounded-full bg-muted/60"></span>
+            </div>
+            <p id="empty-text" class="text-muted text-[15px] leading-relaxed">
+              Awaiting an image. Ranked results appear here the moment the model sees your file.
+            </p>
+          </div>
+        </div>
+
+        <!-- results -->
+        <div id="results" class="hidden flex-1 flex flex-col">
+          <!-- Top-1 highlight card -->
+          <div id="top1" class="rounded-xl border border-signal/40 bg-signal/[0.06] p-4 mb-4">
+            <div class="flex items-start justify-between gap-4">
+              <div class="min-w-0">
+                <p class="font-mono text-[10px] tracking-[0.2em] uppercase text-signal mb-1.5">Top match</p>
+                <p id="top1-label" class="font-display text-xl sm:text-2xl font-semibold truncate">—</p>
+              </div>
+              <p id="top1-pct" class="font-mono text-2xl sm:text-3xl font-semibold text-signal tabular-nums shrink-0">0.0%</p>
+            </div>
+            <div class="track h-2 mt-3.5">
+              <div class="fill" data-top1 style="background:linear-gradient(90deg,#F5A623,#FFC65C)"></div>
+            </div>
+          </div>
+
+          <!-- remaining ranked rows -->
+          <p class="font-mono text-[10px] tracking-[0.2em] uppercase text-muted mb-3">Also considered</p>
+          <div id="rows" class="space-y-3.5"></div>
+        </div>
+      </section>
+    </div>
+
+    <footer class="mt-9 flex items-center justify-between flex-wrap gap-2">
+      <p class="font-mono text-[11px] text-muted/70 tracking-wide">100% on-device inference · no backend</p>
+      <p class="font-mono text-[11px] text-muted/70 tracking-wide">model · WohTH0-Ju</p>
+    </footer>
+  </main>
+
+<script type="text/javascript">
+  /* ------------------------------------------------------------------
+     MODEL LOGIC (Teachable Machine) — kept intact.
+     tmImage.load(...) / model.getTotalClasses() / model.predict(...)
+  ------------------------------------------------------------------ */
+  const URL = "https://teachablemachine.withgoogle.com/models/WohTH0-Ju/";
+  let model, maxPredictions;
+
+  async function init() {
+    const modelURL = URL + "model.json";
+    const metadataURL = URL + "metadata.json";
+    // load the model and metadata
+    model = await tmImage.load(modelURL, metadataURL);
+    maxPredictions = model.getTotalClasses();
+  }
+  /* ------------------------------------------------------------------ */
+
+  // --- DOM refs ---
+  const dropzone  = document.getElementById('dropzone');
+  const fileInput = document.getElementById('file');
+  const preview   = document.getElementById('preview');
+  const prompt    = document.getElementById('prompt');
+  const scan      = document.getElementById('scan');
+  const clearBtn  = document.getElementById('clearBtn');
+  const filename  = document.getElementById('filename');
+
+  const statusDot  = document.getElementById('status-dot');
+  const statusText = document.getElementById('status-text');
+
+  const emptyBox  = document.getElementById('empty');
+  const emptyText = document.getElementById('empty-text');
+  const results   = document.getElementById('results');
+  const rowsBox   = document.getElementById('rows');
+  const inferFlag = document.getElementById('infer-flag');
+  const top1Label = document.getElementById('top1-label');
+  const top1Pct   = document.getElementById('top1-pct');
+  const top1Fill  = document.querySelector('[data-top1]');
+
+  let currentURL = null;   // object URL to revoke
+  let modelReady = false;
+
+  // --- status pill ---
+  function setStatus(state, text) {
+    const map = { loading: 'bg-signal', ready: 'bg-ok', error: 'bg-bad' };
+    statusDot.className = 'w-2.5 h-2.5 rounded-full ' + (map[state] || 'bg-muted');
+    if (state === 'loading') statusDot.classList.add('status-dot');
+    statusText.textContent = text;
+    statusText.className = 'font-mono text-xs tracking-wide ' +
+      (state === 'error' ? 'text-bad' : state === 'ready' ? 'text-text' : 'text-muted');
+  }
+
+  function showMessage(msg, isError) {
+    results.classList.add('hidden');
+    emptyBox.classList.remove('hidden');
+    emptyText.textContent = msg;
+    emptyText.className = 'text-[15px] leading-relaxed ' + (isError ? 'text-bad' : 'text-muted');
+  }
+
+  // --- boot: auto-load model on startup ---
+  (async function boot() {
+    setStatus('loading', 'Loading model…');
+    try {
+      await init();
+      modelReady = true;
+      setStatus('ready', 'Model ready · ' + maxPredictions + ' classes');
+    } catch (err) {
+      console.error(err);
+      modelReady = false;
+      setStatus('error', 'Model failed to load');
+      showMessage("Couldn't load the model. Check your connection and reload the page.", true);
+    }
+  })();
+
+  // --- file intake ---
+  function handleFile(file) {
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      showMessage("That file isn't an image. Try a JPG, PNG, WebP, or GIF.", true);
+      return;
+    }
+    if (currentURL) URL_revoke(currentURL);
+    currentURL = window.URL.createObjectURL(file);
+
+    preview.src = currentURL;
+    preview.classList.remove('hidden');
+    prompt.classList.add('hidden');
+    dropzone.style.setProperty('--vf', '#F5A623');
+    filename.textContent = file.name;
+    clearBtn.classList.remove('hidden');
+
+    preview.onload = () => runPrediction();
+    preview.onerror = () => showMessage("Couldn't read that image file. Try another one.", true);
+  }
+
+  function URL_revoke(u) { try { window.URL.revokeObjectURL(u); } catch (_) {} }
+
+  // --- inference + render ---
+  async function runPrediction() {
+    if (!modelReady) {
+      showMessage('The model is still loading. Give it a moment, then try again.', true);
+      return;
+    }
+    scan.classList.add('on');
+    inferFlag.classList.remove('hidden');
+    try {
+      // model.predict accepts an image / canvas / video element (unchanged logic)
+      const prediction = await model.predict(preview);
+
+      const ranked = prediction
+        .slice()
+        .sort((a, b) => b.probability - a.probability)
+        .slice(0, 5);                       // Top-5 only
+
+      renderResults(ranked);
+    } catch (err) {
+      console.error(err);
+      showMessage('Something went wrong during inference. Try a different image.', true);
+    } finally {
+      scan.classList.remove('on');
+      inferFlag.classList.add('hidden');
+    }
+  }
+
+  function pct(p) { return (p * 100).toFixed(1) + '%'; }
+
+  function renderResults(ranked) {
+    emptyBox.classList.add('hidden');
+    results.classList.remove('hidden');
+
+    // Top-1
+    const best = ranked[0];
+    top1Label.textContent = best.className;
+    top1Pct.textContent = pct(best.probability);
+
+    // remaining rows (ranks 2..5)
+    rowsBox.innerHTML = '';
+    ranked.slice(1).forEach((p, i) => {
+      const row = document.createElement('div');
+      row.className = 'rowin';
+      row.style.animationDelay = (i * 60) + 'ms';
+      row.innerHTML =
+        '<div class="flex items-baseline justify-between gap-3 mb-1.5">' +
+          '<span class="text-text text-[15px] font-medium truncate">' + escapeHTML(p.className) + '</span>' +
+          '<span class="font-mono text-sm text-muted tabular-nums shrink-0">' + pct(p.probability) + '</span>' +
+        '</div>' +
+        '<div class="track h-1.5"><div class="fill" style="background:#5B7CFF"></div></div>';
+      rowsBox.appendChild(row);
+      // animate width on next frame
+      const fill = row.querySelector('.fill');
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        fill.style.width = (p.probability * 100) + '%';
+      }));
+    });
+
+    // animate Top-1 bar
+    top1Fill.style.width = '0%';
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      top1Fill.style.width = (best.probability * 100) + '%';
+    }));
+  }
+
+  function escapeHTML(s) {
+    return String(s).replace(/[&<>"']/g, c =>
+      ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  }
+
+  // --- reset ---
+  function clearAll() {
+    if (currentURL) { URL_revoke(currentURL); currentURL = null; }
+    preview.src = '';
+    preview.classList.add('hidden');
+    prompt.classList.remove('hidden');
+    dropzone.style.setProperty('--vf', '#2A3550');
+    filename.textContent = 'No file selected';
+    clearBtn.classList.add('hidden');
+    fileInput.value = '';
+    showMessage('Awaiting an image. Ranked results appear here the moment the model sees your file.', false);
+  }
+
+  // --- events ---
+  dropzone.addEventListener('click', () => fileInput.click());
+  dropzone.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); }
+  });
+  fileInput.addEventListener('change', (e) => handleFile(e.target.files[0]));
+  clearBtn.addEventListener('click', (e) => { e.stopPropagation(); clearAll(); });
+
+  ['dragenter', 'dragover'].forEach(ev =>
+    dropzone.addEventListener(ev, (e) => {
+      e.preventDefault();
+      dropzone.classList.add('border-signal');
+      dropzone.style.setProperty('--vf', '#F5A623');
+    })
+  );
+  ['dragleave', 'drop'].forEach(ev =>
+    dropzone.addEventListener(ev, (e) => {
+      e.preventDefault();
+      if (ev === 'dragleave' && dropzone.contains(e.relatedTarget)) return;
+      dropzone.classList.remove('border-signal');
+      if (!currentURL) dropzone.style.setProperty('--vf', '#2A3550');
+    })
+  );
+  dropzone.addEventListener('drop', (e) => {
+    const file = e.dataTransfer.files && e.dataTransfer.files[0];
+    handleFile(file);
+  });
+
+  // avoid the browser opening a dropped file outside the zone
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('drop', (e) => e.preventDefault());
+</script>
+</body>
+</html>
